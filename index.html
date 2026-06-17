@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>360° 全景空间</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  #app { position: fixed; inset: 0; }
+  canvas { display: block; cursor: grab; }
+  canvas.grabbing { cursor: grabbing; }
+
+  /* 加载界面 */
+  #loader {
+    position: fixed; inset: 0; z-index: 20;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: #0a0a0a; color: #fff; transition: opacity .6s ease;
+  }
+  #loader.hidden { opacity: 0; pointer-events: none; }
+  .ring {
+    width: 54px; height: 54px; border-radius: 50%;
+    border: 3px solid rgba(255,255,255,.15); border-top-color: #fff;
+    animation: spin 1s linear infinite; margin-bottom: 18px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #loader .tip { font-size: 14px; letter-spacing: 2px; opacity: .7; }
+
+  /* 顶部信息条 */
+  #topbar {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 10;
+    padding: 18px 22px; color: #fff; pointer-events: none;
+    background: linear-gradient(180deg, rgba(0,0,0,.45), transparent);
+  }
+  #topbar h1 { font-size: 16px; font-weight: 600; letter-spacing: 1px; }
+  #topbar p { font-size: 12px; opacity: .65; margin-top: 4px; }
+
+  /* 操作提示 */
+  #hint {
+    position: fixed; bottom: 26px; left: 50%; transform: translateX(-50%);
+    z-index: 10; color: #fff; font-size: 13px; letter-spacing: 1px;
+    background: rgba(0,0,0,.4); backdrop-filter: blur(6px);
+    padding: 9px 18px; border-radius: 999px; border: 1px solid rgba(255,255,255,.12);
+    display: flex; align-items: center; gap: 10px;
+    transition: opacity .5s ease;
+  }
+  #hint.fade { opacity: 0; }
+  #hint .dot { width: 6px; height: 6px; border-radius: 50%; background: #6cf; box-shadow: 0 0 8px #6cf; }
+
+  /* 控制按钮 */
+  #controls {
+    position: fixed; bottom: 24px; right: 22px; z-index: 10;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .btn {
+    width: 44px; height: 44px; border-radius: 12px;
+    background: rgba(20,20,20,.55); backdrop-filter: blur(8px);
+    border: 1px solid rgba(255,255,255,.14); color: #fff;
+    font-size: 20px; cursor: pointer; display: flex; align-items: center; justify-content: center;
+    transition: background .2s, transform .1s;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .btn:hover { background: rgba(50,50,50,.75); }
+  .btn:active { transform: scale(.92); }
+  .btn.active { background: #2b6cff; border-color: #2b6cff; }
+</style>
+</head>
+<body>
+  <div id="app"></div>
+
+  <div id="topbar">
+    <h1>360° 全景空间</h1>
+    <p>包间实景 · 拖动鼠标自由环视</p>
+  </div>
+
+  <div id="hint"><span class="dot"></span>按住鼠标左键拖动查看 · 滚轮缩放</div>
+
+  <div id="controls">
+    <button class="btn" id="autoBtn" title="自动旋转">⟳</button>
+    <button class="btn" id="fsBtn" title="全屏">⛶</button>
+  </div>
+
+  <div id="loader">
+    <div class="ring"></div>
+    <div class="tip">全景加载中…</div>
+  </div>
+
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+const appEl = document.getElementById('app');
+const loaderEl = document.getElementById('loader');
+const hintEl = document.getElementById('hint');
+const autoBtn = document.getElementById('autoBtn');
+const fsBtn = document.getElementById('fsBtn');
+
+// ---------- 场景 ----------
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1100);
+camera.position.set(0, 0, 0.01); // 相机置于球心
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+appEl.appendChild(renderer.domElement);
+const canvas = renderer.domElement;
+
+// 内翻球体：把等距柱状全景贴到内表面
+const geometry = new THREE.SphereGeometry(500, 64, 48);
+geometry.scale(-1, 1, 1); // 翻转法线，从内部观看
+
+const loader = new THREE.TextureLoader();
+loader.load('panorama.png', (texture) => {
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const material = new THREE.MeshBasicMaterial({ map: texture });
+  const sphere = new THREE.Mesh(geometry, material);
+  scene.add(sphere);
+  loaderEl.classList.add('hidden');
+  // 数秒后淡出操作提示
+  setTimeout(() => hintEl.classList.add('fade'), 4500);
+}, undefined, () => {
+  loaderEl.querySelector('.tip').textContent = '图片加载失败，请确认 panorama.png 与本页面在同一目录';
+});
+
+// ---------- 视角控制 ----------
+let lon = 0, lat = 0;            // 经度(水平)、纬度(垂直)
+let isUserInteracting = false;
+let onPointerDownX = 0, onPointerDownY = 0;
+let onPointerDownLon = 0, onPointerDownLat = 0;
+let autoRotate = false;
+
+function onPointerDown(clientX, clientY) {
+  isUserInteracting = true;
+  onPointerDownX = clientX; onPointerDownY = clientY;
+  onPointerDownLon = lon;   onPointerDownLat = lat;
+  canvas.classList.add('grabbing');
+  hintEl.classList.add('fade');
+}
+function onPointerMove(clientX, clientY) {
+  if (!isUserInteracting) return;
+  // 0.1 系数让拖动手感更贴近真实环视
+  lon = (onPointerDownX - clientX) * 0.1 + onPointerDownLon;
+  lat = (clientY - onPointerDownY) * 0.1 + onPointerDownLat;
+}
+function onPointerUp() {
+  isUserInteracting = false;
+  canvas.classList.remove('grabbing');
+}
+
+// 鼠标
+canvas.addEventListener('mousedown', e => { e.preventDefault(); onPointerDown(e.clientX, e.clientY); });
+window.addEventListener('mousemove', e => onPointerMove(e.clientX, e.clientY));
+window.addEventListener('mouseup', onPointerUp);
+
+// 触摸
+canvas.addEventListener('touchstart', e => { const t = e.touches[0]; onPointerDown(t.clientX, t.clientY); }, { passive: true });
+canvas.addEventListener('touchmove', e => { const t = e.touches[0]; onPointerMove(t.clientX, t.clientY); }, { passive: true });
+canvas.addEventListener('touchend', onPointerUp);
+
+// 滚轮缩放（调整视场角）
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  camera.fov = THREE.MathUtils.clamp(camera.fov + e.deltaY * 0.05, 30, 90);
+  camera.updateProjectionMatrix();
+}, { passive: false });
+
+// 自动旋转开关
+autoBtn.addEventListener('click', () => {
+  autoRotate = !autoRotate;
+  autoBtn.classList.toggle('active', autoRotate);
+});
+
+// 全屏
+fsBtn.addEventListener('click', () => {
+  if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
+  else document.exitFullscreen?.();
+});
+
+// 自适应窗口
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ---------- 渲染循环 ----------
+function animate() {
+  requestAnimationFrame(animate);
+  if (autoRotate && !isUserInteracting) lon += 0.05;
+
+  lat = Math.max(-85, Math.min(85, lat));   // 限制上下角度
+  const phi = THREE.MathUtils.degToRad(90 - lat);
+  const theta = THREE.MathUtils.degToRad(lon);
+
+  const target = new THREE.Vector3(
+    Math.sin(phi) * Math.cos(theta),
+    Math.cos(phi),
+    Math.sin(phi) * Math.sin(theta)
+  );
+  camera.lookAt(target);
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>
